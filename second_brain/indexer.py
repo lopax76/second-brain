@@ -97,10 +97,14 @@ def iter_files(
     # The workspace root is the SUPERIOR graph: it must not swallow the projects (each has its
     # own graph) nor the folders the workspace excludes. Pruned at the walk, never read.
     pruned: set[str] = set()
+    skip_names: frozenset[str] = frozenset()
     from second_brain import workspace as _ws
     ws = _ws.find_workspace(root)
-    if ws is not None and Path(root).resolve() == ws.root:
-        pruned = ws.pruned_dirs()
+    if ws is not None:
+        # 0.11: folder names the workspace keeps out of EVERY graph (superior and projects)
+        skip_names = ws.skip_names
+        if Path(root).resolve() == ws.root:
+            pruned = ws.pruned_dirs()
     stack: list[tuple[str, str]] = [(os.fspath(root), "")]
     while stack:
         dirpath, prefix = stack.pop()
@@ -124,6 +128,8 @@ def iter_files(
                     if os.path.isfile(os.path.join(entry.path, "graph.json")):
                         graphify.append(rel)
                 if is_ignored_dir(name) or _entry_is_reparse(entry):
+                    continue
+                if skip_names and name in skip_names:
                     continue
                 if pruned and rel in pruned:
                     continue

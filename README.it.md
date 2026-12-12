@@ -302,6 +302,15 @@ Una cartella che contiene molti progetti diventa uno **spazio di lavoro**
 - **un solo server MCP** per tutto: `second-brain-mcp <spazio>`; ogni strumento accetta `progetto`
   (vuoto = il progetto della cartella di lavoro dell'agente, `"superiore"` = tutto lo spazio).
 
+**Copie di lavoro e cartelle generate (0.11).** In `.secondbrain-workspace.json`, `aggiungi`
+accetta i caratteri jolly per segmento di percorso (`"corsie-*/*"`, `"i2-mod*"`): ogni cartella
+che corrisponde è un progetto con il suo grafo piccolo, le nuove entrano e le archiviate escono da
+sole (senza modificare il file né riavviare). `escludi_ovunque` elenca **nomi** di cartelle mai
+visitate in nessun grafo, superiore o di progetto (`[".local"]` per le cartelle di risultati che il
+`.gitignore` del progetto esclude: SB legge solo il `.gitignore` della radice di un grafo). Misurato
+su uno spazio di 1,1 milioni di file: il grafo superiore è sceso a 4.817 file e ognuna delle 119
+copie di lavoro a ~6.000.
+
 **Più agenti, nessuna sovrascrittura.** Un registro condiviso dei lavori dice a un agente, prima
 che scriva un file, se un altro agente ci sta lavorando (`blocco`), se sta lavorando su qualcosa
 di collegato (`attenzione`) o nessuna delle due (`ok`). Claude Code e Codex lo applicano con lo
@@ -311,7 +320,12 @@ strumento MCP `posso_scrivere`. Su Windows Codex esegue gli hook con la shell de
 spesso PowerShell: scrivi il comando senza virgolette attorno al percorso dell'eseguibile
 (`C:\...\second-brain.exe hook-scrittura --agente codex`), altrimenti PowerShell lo rifiuta e
 Codex lascia passare la scrittura. Imposta `SECOND_BRAIN_AGENT` nella configurazione del server di
-ogni client. Anche gli store dei grafi si scrivono sotto un lucchetto fra processi, e chi lo
+ogni client. Un lavoro appartiene a una sessione dell'agente, lo stesso identificativo negli hook e
+nelle chiamate MCP: i sotto-agenti di una sessione sono un lavoro solo, gli esecutori in parallelo
+lavori distinti. Finisce con il suo processo, con `chiudi_lavoro` o con `second-brain hook-fine` su
+SessionEnd (su Stop e UserPromptSubmit segna il turno). `second-brain lavori` elenca i lavori,
+`lavori diario` mostra blocchi, scadenze e chiusure, `lavori libera <id> --motivo <perché>` libera
+un lavoro rimasto appeso. Anche gli store dei grafi si scrivono sotto un lucchetto fra processi, e chi lo
 ottiene dopo controlla prima cosa ha già fatto chi c'era: il suo lavoro si riusa, non si cancella.
 
 **graphify come strato del codice.** Dove un progetto ha `graphify-out/graph.json`
@@ -428,7 +442,7 @@ Doc di riferimento: lo [schema & tassonomia di `graph.json`](docs/graph-format.m
 
 ## Stato & roadmap
 
-Beta — **v0.10.3** (spazio di lavoro, grafo superiore, registro dei lavori fra agenti con hook per Claude Code e Codex, strato del codice da graphify). Funzionante oggi: il grafo tipizzato; il **gate** anti-deriva;
+Beta — **v0.11.1** (spazio di lavoro con copie di lavoro ed esclusioni per grafo, grafo superiore, memoria del server limitata, registro dei lavori fra agenti con hook per Claude Code e Codex, strato del codice da graphify). Funzionante oggi: il grafo tipizzato; il **gate** anti-deriva;
 l'**indicizzazione incrementale** (un rebuild rilegge solo i file il cui contenuto è cambiato;
 `build --full` forza la rilettura completa); le **query
 auto-aggiornanti** (ricostruiscono solo quando il progetto è cambiato, senza scheduler); il viewer

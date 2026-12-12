@@ -9,6 +9,7 @@ tens of thousands. Pure functions over a :class:`~second_brain.model.Graph`; no 
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from typing import Any
 
@@ -533,11 +534,42 @@ def why(
 # bounded (LRU eviction) so it can't grow without limit across many distinct queries.
 _FOCUS_CACHE: OrderedDict[Any, dict[str, float]] = OrderedDict()
 _FOCUS_CACHE_MAX = 256
+# 0.11.1: the bound was 256 ENTRIES whatever their size, and an entry holds one score per node of
+# the graph (plus the seeds in its key). On a 1.1-million-node graph that is ~90 MB per entry: 256
+# distinct focus calls could pin tens of GB in one server — the shape of the 25/11/2026 incident
+# (one copy at 9 GB). Now the cache is also bounded by the total number of values it holds
+# (SECOND_BRAIN_FOCUS_VALORI, default 1,000,000 ~ 100 MB); an entry larger than that is not kept.
+_FOCUS_COST: dict[Any, int] = {}
+_FOCUS_TOTAL = 0
+
+
+def _focus_max_values() -> int:
+    try:
+        return max(0, int(os.environ.get("SECOND_BRAIN_FOCUS_VALORI", "1000000")))
+    except ValueError:
+        return 1_000_000
+
+
+def _focus_remember(key: Any, scores: dict[str, float], cost: int) -> None:
+    global _FOCUS_TOTAL
+    cap = _focus_max_values()
+    if cost > cap:
+        return  # one entry would exceed the whole budget: compute it again next time
+    _FOCUS_CACHE[key] = scores
+    _FOCUS_CACHE.move_to_end(key)
+    _FOCUS_TOTAL += cost - _FOCUS_COST.get(key, 0)
+    _FOCUS_COST[key] = cost
+    while _FOCUS_CACHE and (len(_FOCUS_CACHE) > _FOCUS_CACHE_MAX or _FOCUS_TOTAL > cap):
+        old, _ = _FOCUS_CACHE.popitem(last=False)  # evict oldest (LRU)
+        _FOCUS_TOTAL -= _FOCUS_COST.pop(old, 0)
 
 
 def clear_focus_cache() -> None:
     """Drop the cached personalised-PageRank scores (call after rebuilding in-process)."""
+    global _FOCUS_TOTAL
     _FOCUS_CACHE.clear()
+    _FOCUS_COST.clear()
+    _FOCUS_TOTAL = 0
 
 
 def _graph_fingerprint(graph: Graph) -> int:
@@ -628,10 +660,7 @@ def focus(
         scores = (rank.personalised(graph, seeds, damping=damping) if seeds
                   else rank.pagerank(graph, damping=damping))
         if use_cache:
-            _FOCUS_CACHE[key] = scores
-            _FOCUS_CACHE.move_to_end(key)
-            while len(_FOCUS_CACHE) > _FOCUS_CACHE_MAX:
-                _FOCUS_CACHE.popitem(last=False)  # evict oldest (LRU)
+            _focus_remember(key, scores, len(scores) + len(seeds))
     elif use_cache:
         _FOCUS_CACHE.move_to_end(key)  # mark as recently used
 

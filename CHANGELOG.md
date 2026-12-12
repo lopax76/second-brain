@@ -4,6 +4,106 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.11.1] - 2026-12-12
+
+The MCP server's memory no longer grows with use. Measured on 26/11/2026 with real servers
+(stdio, as Claude Code and Codex run them):
+
+- **focus score cache bounded by size, not only by count.** Each cached answer holds one score per
+  node of the graph; the limit was 256 answers whatever their size. On Documents' superior graph
+  (74,438 nodes) 0.11.0 grew by ~5 MB per distinct focus (80 calls: 1,117 -> 1,491 MB, no end in
+  sight); by the same arithmetic a 1.1-million-node graph pins ~75 MB per call, tens of GB at the
+  limit — consistent with the 9 GB copy of 25/11. Now also capped at `SECOND_BRAIN_FOCUS_VALORI`
+  values in total (default 1,000,000, ~100 MB); an answer larger than that is not kept. Same 80
+  calls: flat at ~1,230 MB from the 20th on.
+- **graph caches of the server are least-recently-used**, at most `SECOND_BRAIN_MAX_GRAFI` graphs
+  (default 8), the `health` one too. A server bound to a workspace kept every project graph it had
+  loaded: +12 MB per project (20 working copies: 53 -> 294 MB; 30: 410 MB). Now 30 copies stay at
+  ~240 MB, and 150 rebuilds in a row stay at 64 MB.
+
+## [0.11.0] - 2026-11-25 (published with 0.11.1)
+
+A workspace full of working copies no longer turns into one giant graph. Measured on P:\Progetti
+(25/11/2026): the superior graph held 1,111,073 nodes (881 MB of `graph.json`, 15 s and 3.1 GB to
+load, 36 s for the freshness check), 53 % of them generated `.local` result folders and the rest
+mostly 119 working copies of one repository. Every MCP server whose agent worked in a copy loaded
+it, and so did the write hook (`posso_scrivere` -> linked-file warning): 2.7-3.1 GB and up to 19 s
+per write.
+
+### Added
+
+- **Wildcards in `aggiungi`** (`*` `?` `[..]` per path segment, e.g. `"corsie-*/*"`): each matching
+  folder is a project with its own graph and its own registry key. Hidden folders never match; a
+  folder in `escludi` is never a project.
+- **`escludi_ovunque`**: folder names never walked in any graph of the workspace, superior and
+  projects (e.g. `[".local"]`). Changing it refreshes the existing graphs by itself (the walk, and
+  so the signature, changes).
+
+### Changed
+
+- **The workspace is read again when the folders that chose its projects change**, not only when
+  its file changes: a new working copy (or a new top-level project under `"auto"`) is a project at
+  the next lookup, an archived one stops being one. Cost: one `stat` per watched folder (1000
+  lookups in 0.065 s with 2 watched folders).
+
+Measured with the source on P:\Progetti and the new keys applied in memory only: superior graph
+4,817 files (walk 0.1 s, was 10.9 s), 119 working-copy projects, median 5,890 files, largest 6,589.
+
+## [0.10.9] - 2026-11-21
+
+The hooks no longer outlive Claude Code's patience. On 20-21/11/2026 `hook-fine` was killed at its
+15 s limit 13 times and `hook-scrittura` at its 20 s limit 5 times, and each kill showed a warning
+in the session; at rest the whole hook takes 0.3 s, so the time was spent waiting.
+
+### Fixed
+
+- **Hooks give up the registry lock after 8 s** (`ATTESA_HOOK_S`) instead of 30, below the hook
+  limits: `hook-fine` marks nothing that turn, `hook-scrittura` allows the write, as both already
+  did on any internal error.
+- **The project graph is read outside the lock.** `posso_scrivere` loaded the graph (11 MB on a
+  large project) while holding the lock of every agent whenever another work was alive in the
+  project; the linked-file warning is now computed after the lock is released.
+
+### Added
+
+- **The journal says who makes the hooks wait:** a lock wait over 2 s is written as
+  `attesa-lucchetto`, a lock given up as `lucchetto-occupato` with the holder seen.
+
+## [0.10.8] - 2026-11-07
+
+The work registry no longer confuses two executors of the same agent. Reproduced on 0.10.7: an
+executor was refused its own files, two executors ended up in a single work, and the end of one
+subagent dropped the protection of both.
+
+### Fixed
+
+- **Identity is exactly (agent, session).** An empty session matched any other, and `inizia`
+  ignored the session: a declaration through the MCP joined another executor's work, whose hook
+  then refused the first executor's files. The MCP tools now read the session from `_meta`
+  (Codex). Claude Code's MCP server knows no reliable session, since its variable stays old after
+  `/clear`, and the command line has none: a missing session matches only inside the same agent
+  process. Subagents share their session's work (measured on Claude Code 2.1.319 and Codex 0.167).
+- **A work belongs to the agent's process, not to an MCP server.** Every Codex subagent starts a
+  server of its own, and the work ended with it. The creation time guards against a reused pid.
+- **A live executor keeps its files through a long silence.** 30 minutes without writes during a
+  long run freed them. With a live owner in the middle of a turn the limit is now 12 hours; the 30
+  minutes apply after the turn ended or when the owner is unknown.
+- **A contested declaration no longer blocks both sides:** the file stays with who has it.
+- **Works written by 0.10.7 are dropped on load:** their identity and owner mean something else.
+
+### Changed
+
+- **`hook-fine`:** only SessionEnd frees the session's files. Stop marks the end of the turn: it
+  also comes with the session still open. A subagent's Stop marks nothing. Register it on
+  UserPromptSubmit too, so that a turn that only reads keeps its files.
+
+### Added
+
+- **Journal** `lavori-eventi.jsonl`: every start, block, expiry and closure, with the reason.
+- **`second-brain lavori diario`** and **`second-brain lavori libera <id> --motivo <why>`**.
+  `lavori` now takes the folder as `--path`.
+- **Refusals say whose work it is**: work id and both sessions.
+
 ## [0.10.3] - 2026-10-03
 
 `focus` answers with the files, not with their backups. Measured on a real project (two tasks,

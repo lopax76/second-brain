@@ -296,6 +296,14 @@ One folder holding many projects becomes a **workspace** (`second-brain workspac
 - **one MCP server** for everything: `second-brain-mcp <workspace>`; every tool takes `progetto`
   (empty = the project of the agent's working folder, `"superiore"` = the whole workspace).
 
+**Working copies and generated folders (0.11).** In `.secondbrain-workspace.json`, `aggiungi`
+accepts wildcards per path segment (`"corsie-*/*"`, `"i2-mod*"`): every matching folder is a
+project with its own small graph, new ones join and archived ones leave by themselves (no edit of
+the file, no restart). `escludi_ovunque` lists folder **names** never walked in any graph,
+superior or project (`[".local"]` for result folders that a project's own `.gitignore` excludes:
+SB reads only the `.gitignore` of a graph's root). Measured on a workspace of 1.1 million files:
+the superior graph went to 4,817 files and each of the 119 working copies to ~6,000.
+
 **Several agents, no overwrites.** A shared work registry tells an agent, before it writes a file,
 whether another agent is working on it (`blocco`), on something linked to it (`attenzione`), or
 neither (`ok`). Claude Code and Codex enforce it with the same hook (`second-brain
@@ -304,7 +312,12 @@ hook-scrittura --agente <name>` on PreToolUse/PostToolUse for Edit/Write, and fo
 On Windows Codex runs hooks through the session shell, often PowerShell: write the command
 without quotes around the executable path (`C:\...\second-brain.exe hook-scrittura --agente
 codex`), or PowerShell rejects it and Codex lets the write through. Set
-`SECOND_BRAIN_AGENT` in each client's server config. The graph stores themselves are written
+`SECOND_BRAIN_AGENT` in each client's server config. A work belongs to one agent session, the
+same id in hooks and MCP calls, so a session's subagents are one work and parallel executors are
+separate. It ends with its process, with `chiudi_lavoro` or with `second-brain hook-fine` on
+SessionEnd (on Stop and UserPromptSubmit it marks the turn). `second-brain lavori` lists the works,
+`lavori diario` shows every block, expiry and closure, `lavori libera <id> --motivo <why>` frees a
+stuck work. The graph stores themselves are written
 under a cross-process lock, and whoever gets the lock next first checks what the previous holder
 already did — its work is reused, never overwritten.
 
@@ -422,7 +435,7 @@ Reference docs: the [`graph.json` schema & taxonomy](docs/graph-format.md) and t
 
 ## Status & roadmap
 
-Beta — **v0.10.3** (workspaces, superior graph, multi-agent work registry with a Claude Code and Codex hook, graphify code layer). Working today: the typed graph; the anti-drift **gate**; **incremental
+Beta — **v0.11.1** (workspaces with working copies and per-graph exclusions, superior graph, bounded server memory, multi-agent work registry with a Claude Code and Codex hook, graphify code layer). Working today: the typed graph; the anti-drift **gate**; **incremental
 indexing** (a rebuild re-reads only the files whose content moved; `build --full` forces a
 complete re-read); **self-refreshing
 reads** (queries rebuild only when the project changed, no scheduler); the offline **2D

@@ -434,12 +434,26 @@ def cmd_workspace(args: argparse.Namespace) -> int:
 
 def cmd_lavori(args: argparse.Namespace) -> int:
     from second_brain import lavori
+    if args.azione == "libera":
+        if not args.lavoro or not args.motivo.strip():
+            print("uso: second-brain lavori libera <id> --motivo <perche'>", file=sys.stderr)
+            return 2
+        print(json.dumps(lavori.libera(args.path, args.lavoro, args.motivo),
+                         ensure_ascii=False, indent=1))
+        return 0
+    if args.azione == "diario":
+        for riga in lavori.diario(args.path, args.ultimi):
+            print(json.dumps(riga, ensure_ascii=False))
+        return 0
     rows = lavori.in_corso(args.path)
     if not rows:
         print("nessun lavoro in corso")
     for r in rows:
-        print(f"  {r['progetto']:<24} {r['agente']:<12} dal {r['dal']}  "
-              f"ultimo {r['ultimo_segnale']}  {r['intento']}")
+        stato = "turno finito" if r["turno_finito"] else "al lavoro"
+        print(f"  {r['lavoro']}  {r['progetto']:<24} {r['agente']:<12} dal {r['dal']}  "
+              f"ultimo {r['ultimo_segnale']}  {stato}  {r['intento']}")
+        print(f"      sessione {r['sessione'] or 'non nota'}  processo {r['pid'] or 'non noto'}"
+              f"  file {r['file_totali']}")
         for f in r["file"]:
             print(f"      {f}")
     return 0
@@ -452,20 +466,25 @@ def _agente(args: argparse.Namespace) -> str:
 
 def cmd_inizia(args: argparse.Namespace) -> int:
     from second_brain import lavori
-    print(json.dumps(lavori.inizia(args.path, _agente(args), intento=args.intento,
-                                   file=args.file), ensure_ascii=False, indent=1))
+    pid, avvio = lavori.proprietario()
+    print(json.dumps(lavori.inizia(args.path, _agente(args), intento=args.intento, file=args.file,
+                                   sessione=args.sessione, pid=pid, avvio=avvio),
+                     ensure_ascii=False, indent=1))
     return 0
 
 
 def cmd_chiudi(args: argparse.Namespace) -> int:
     from second_brain import lavori
-    print(json.dumps(lavori.chiudi(args.path, _agente(args)), ensure_ascii=False, indent=1))
+    print(json.dumps(lavori.chiudi(args.path, _agente(args), sessione=args.sessione,
+                                   pid=lavori.proprietario()[0]), ensure_ascii=False, indent=1))
     return 0
 
 
 def cmd_posso_scrivere(args: argparse.Namespace) -> int:
     from second_brain import lavori
-    res = lavori.posso_scrivere(args.file, _agente(args))
+    pid, avvio = lavori.proprietario()
+    res = lavori.posso_scrivere(args.file, _agente(args), sessione=args.sessione, pid=pid,
+                                avvio=avvio)
     print(json.dumps(res, ensure_ascii=False, indent=1))
     return 3 if res["esito"] == "blocco" else 0
 
@@ -494,6 +513,31 @@ def _hook_targets(inp: dict) -> list[str]:
     return out
 
 
+def cmd_hook_fine(args: argparse.Namespace) -> int:
+    """Turn and session hook. SessionEnd frees the session's files. Stop only marks the end of a
+    turn (0.10.8): it comes after every turn, also with the session still open, and an executor
+    that exits frees its files with its process. UserPromptSubmit marks a new turn. A subagent's
+    turn is not the session's: it marks nothing. Never fails the session."""
+    from second_brain import lavori
+    try:
+        data = json.load(sys.stdin)
+        cwd = data.get("cwd") or os.getcwd()
+        agente = args.agente or "claude-code"
+        sessione = str(data.get("session_id", ""))
+        evento = data.get("hook_event_name", "")
+        pid = lavori.proprietario()[0]
+        attesa = lavori.ATTESA_HOOK_S   # 0.10.9: give up before Claude Code kills the hook
+        if evento == "SessionEnd":
+            lavori.chiudi_sessione(cwd, agente, sessione, pid, attesa=attesa)
+        elif evento == "Stop" and not data.get("agent_id"):
+            lavori.fine_turno(cwd, agente, sessione, pid, attesa=attesa)
+        elif evento == "UserPromptSubmit":
+            lavori.turno_ripreso(cwd, agente, sessione, pid, attesa=attesa)
+    except Exception as exc:  # noqa: BLE001 - a hook must never break the work
+        print(f"second-brain hook-fine: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return 0
+
+
 def cmd_hook_scrittura(args: argparse.Namespace) -> int:
     """PreToolUse/PostToolUse hook for file writes, for Claude Code and Codex (JSON on stdin).
 
@@ -514,12 +558,18 @@ def cmd_hook_scrittura(args: argparse.Namespace) -> int:
         if not targets:
             return 0
         agente = args.agente or "claude-code"
+        sessione = str(data.get("session_id", ""))
         if data.get("hook_event_name") == "PostToolUse":
             for t in targets:
-                lavori.dopo_scrittura(t, agente)
+                lavori.dopo_scrittura(t, agente, sessione=sessione)
             return 0
+        pid, avvio = lavori.proprietario()
+        if not sessione:
+            avvisi.append("l'hook non ha ricevuto la sessione: questo lavoro non si distingue "
+                          "dagli altri senza sessione dello stesso agente")
         for t in targets:
-            res = lavori.posso_scrivere(t, agente, sessione=str(data.get("session_id", "")))
+            res = lavori.posso_scrivere(t, agente, sessione=sessione, pid=pid, avvio=avvio,
+                                        attesa=lavori.ATTESA_HOOK_S)
             if res["esito"] == "blocco":
                 blocchi.append(res["motivo"])
             elif res["esito"] == "attenzione":
@@ -668,8 +718,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("path", nargs="?", default=".", help="cartella (default: .)")
     sp.set_defaults(func=cmd_workspace)
 
-    sp = sub.add_parser("lavori", help="lavori in corso degli agenti nello spazio di lavoro")
-    sp.add_argument("path", nargs="?", default=".")
+    sp = sub.add_parser("lavori", help="lavori in corso degli agenti; libera, diario")
+    sp.add_argument("azione", nargs="?", default="elenco",
+                    choices=["elenco", "libera", "diario"])
+    sp.add_argument("lavoro", nargs="?", default="", help="id del lavoro da liberare")
+    sp.add_argument("--path", default=".", help="cartella dello spazio di lavoro (default: .)")
+    sp.add_argument("--motivo", default="", help="obbligatorio per libera")
+    sp.add_argument("--ultimi", type=int, default=30, help="righe del diario (default: 30)")
     sp.set_defaults(func=cmd_lavori)
 
     sp = sub.add_parser("inizia", help="registra un lavoro su un progetto (anti-collisione)")
@@ -677,17 +732,25 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--agente", default="", help="chi lavora (default: dedotto)")
     sp.add_argument("--intento", default="", help="cosa si sta facendo, in una riga")
     sp.add_argument("--file", nargs="*", default=[], help="file che si intende modificare")
+    sp.add_argument("--sessione", default="", help="sessione dell'agente, se la conosce")
     sp.set_defaults(func=cmd_inizia)
 
     sp = sub.add_parser("chiudi", help="chiude il lavoro dell'agente sul progetto")
     sp.add_argument("path", nargs="?", default=".")
     sp.add_argument("--agente", default="")
+    sp.add_argument("--sessione", default="", help="sessione dell'agente, se la conosce")
     sp.set_defaults(func=cmd_chiudi)
 
     sp = sub.add_parser("posso-scrivere", help="controllo prima di scrivere un file (exit 3 = no)")
     sp.add_argument("file")
     sp.add_argument("--agente", default="")
+    sp.add_argument("--sessione", default="", help="sessione dell'agente, se la conosce")
     sp.set_defaults(func=cmd_posso_scrivere)
+
+    sp = sub.add_parser("hook-fine",
+                        help="(interno) hook UserPromptSubmit, Stop e SessionEnd")
+    sp.add_argument("--agente", default="")
+    sp.set_defaults(func=cmd_hook_fine)
 
     sp = sub.add_parser("hook-scrittura",
                         help="(interno) hook PreToolUse/PostToolUse di Claude Code e Codex")

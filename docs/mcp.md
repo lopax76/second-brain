@@ -56,7 +56,11 @@ retry shortly, and the next call picks up the finished graph.
 | `posso_scrivere` | `file` | Call before modifying a file. `esito`: `ok`, `attenzione` (linked to another agent's work, or changed on disk since your last write) or `blocco` (another agent is working on it: do not write), with `motivo` and the other active works. On ok/attenzione the file is recorded as yours. |
 | `inizia_lavoro` | `intento`, `file` (optional list) | Declare your work on the project (intent + files you plan to change): other agents are stopped before touching them. Returns who else is working there and contested files. |
 | `chiudi_lavoro` | – | End your work on the project; frees your files. |
-| `lavori_in_corso` | – | Every active work in the workspace: project, agent, intent, files, last sign of life. |
+| `lavori_in_corso` | – | Every active work in the workspace: id, project, agent, session, owner process, intent, files, last sign of life. |
+
+The session of a call is read from `_meta` (`sessionId`, Codex). Claude Code sends none, and is
+recognised by its agent process, so tools and hooks act on the same work. A client that gives
+neither is one work per agent, separate from any work that has a session.
 
 **Workspaces (0.10).** Started on a workspace folder (`second-brain-mcp <workspace>`), every tool
 above also takes `progetto`: empty = the project of the agent's working folder, `"superiore"` =

@@ -16,9 +16,10 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
-from second_brain import gate, lock, query, store
+from second_brain import gate, lavori, lock, query, store
 from second_brain import report as _report
 from second_brain.freshness import (
     _refresh_ttl,
@@ -33,16 +34,18 @@ try:  # pragma: no cover - import-guard
     # mcp >= 2.0 renamed FastMCP to MCPServer (same decorator API). Before 0.9.6 only the old
     # path was tried, so a fresh install (which pulls mcp 2.x) exited claiming the extra was
     # missing although it was installed.
+    from mcp.server.mcpserver import Context
     from mcp.server.mcpserver import MCPServer as FastMCP
     MCP_SDK = "v2"
 except ImportError:
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp import Context, FastMCP
         MCP_SDK = "v1"
     except ImportError:
         # Stay importable without the optional extra (linters, autodoc, test collection): keep
         # FastMCP as None and fail with a friendly message only when the server is actually run.
         FastMCP = None
+        Context = Any
 
 _NO_MCP = 'The MCP server needs the optional "mcp" extra: pip install "second-brain-graph[mcp]"'
 
@@ -51,8 +54,27 @@ _NO_MCP = 'The MCP server needs the optional "mcp" extra: pip install "second-br
 # within the freshness TTL window (SECOND_BRAIN_REFRESH_TTL, default 150s) instead of re-parsing
 # graph.json and re-stat'ing every file on each call — the difference between ~16s and instant on
 # a 100k-file repo. Outside the window, load_or_refresh re-checks the content signature and
-# reloads/rebuilds if the project changed. One project per server, so a tiny dict suffices.
-_GRAPH_CACHE: dict[str, tuple[float, Graph]] = {}
+# reloads/rebuilds if the project changed.
+# 0.11.1: a server bound to a workspace serves MANY projects (133 on P:\Progetti) and this cache
+# kept every graph it had ever loaded: measured +12 MB per project touched, never given back (20
+# working copies -> 294 MB). It is now least-recently-used, at most SECOND_BRAIN_MAX_GRAFI graphs
+# (default 8); an evicted project is simply loaded again from its store when asked.
+_GRAPH_CACHE: OrderedDict[str, tuple[float, Graph]] = OrderedDict()
+
+
+def _max_grafi() -> int:
+    try:
+        return max(1, int(os.environ.get("SECOND_BRAIN_MAX_GRAFI", "8")))
+    except ValueError:
+        return 8
+
+
+def _ricorda(cache: OrderedDict, key: str, value: Any) -> None:
+    """Put ``key`` in an LRU cache bounded by :func:`_max_grafi`, evicting the oldest."""
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _max_grafi():
+        cache.popitem(last=False)
 
 
 def clear_graph_cache() -> None:
@@ -67,6 +89,7 @@ def _graph(project: str) -> Graph:
     now = time.monotonic()
     cached = _GRAPH_CACHE.get(project)
     if cached is not None and ttl > 0 and (now - cached[0]) < ttl:
+        _GRAPH_CACHE.move_to_end(project)
         return cached[1]
     from second_brain import freshness as _fr
     if project in _BUILDING or not (store.store_dir(project) / "graph.json").is_file():
@@ -77,7 +100,9 @@ def _graph(project: str) -> Graph:
     _PROBLEM[project] = problem
     # a graph served despite a problem is not cached: the next call must retry the refresh
     if problem is None:
-        _GRAPH_CACHE[project] = (now, g)
+        _ricorda(_GRAPH_CACHE, project, (now, g))
+    else:
+        _GRAPH_CACHE.pop(project, None)  # never keep an older graph than the one just served
     return g
 
 
@@ -130,7 +155,7 @@ def _first_build(project: str) -> tuple[Graph, dict[str, Any] | None]:
     return box["graph"], box.get("problem")
 
 
-_STORED: dict[str, tuple[tuple[int, int], Graph]] = {}
+_STORED: OrderedDict[str, tuple[tuple[int, int], Graph]] = OrderedDict()  # LRU, as _GRAPH_CACHE
 
 
 def _stored_graph(project: str) -> Graph | None:
@@ -144,10 +169,11 @@ def _stored_graph(project: str) -> Graph | None:
     key = (st.st_size, st.st_mtime_ns)
     hit = _STORED.get(project)
     if hit is not None and hit[0] == key:
+        _STORED.move_to_end(project)
         return hit[1]
     g = store.load_graph(project)
     if g is not None:
-        _STORED[project] = (key, g)
+        _ricorda(_STORED, project, (key, g))
     return g
 
 
@@ -164,13 +190,42 @@ def _warn(project: str, res: Any) -> Any:
     return res
 
 
+def sessione_chiamata(ctx: Any) -> str:
+    """The session sent with this call: Codex puts it in the `_meta` of every call, the same for a
+    session's subagents (measured on Codex 0.167, 07/11/2026). "" when the client sends none."""
+    meta = getattr(ctx, "meta", None)
+    if meta is None:  # mcp 1.x
+        meta = getattr(getattr(ctx, "request_context", None), "meta", None)
+    if hasattr(meta, "model_dump"):
+        meta = meta.model_dump()
+    if isinstance(meta, dict):
+        turno = meta.get("x-codex-turn-metadata")
+        sessione = meta.get("sessionId") or (turno.get("session_id")
+                                             if isinstance(turno, dict) else "")
+        if sessione:
+            return str(sessione)
+    return ""
+
+
+def chi_chiama(ctx: Any) -> dict[str, Any]:
+    """Session and owner process of the agent calling a tool. Claude Code sends no session, and its
+    CLAUDE_CODE_SESSION_ID stays the one the server started with after /clear, while the hooks get
+    the new one: its agent process identifies it instead. The variable is used only when the
+    process cannot be found."""
+    pid, avvio = lavori.proprietario()
+    sessione = sessione_chiamata(ctx)
+    if not sessione and pid is None:
+        sessione = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    return {"sessione": sessione, "pid": pid, "avvio": avvio}
+
+
 _INSTRUCTIONS = (
     "Second Brain: mappa a basso costo di token dei progetti e della memoria generale. "
     "Orientati con project_map o focus prima di cercare a mano; impact prima di modificare. "
     "In uno spazio di lavoro, `progetto` vuoto = il progetto della tua cartella di lavoro, "
     "'superiore' = tutti i progetti, i file generali e le memorie degli agenti. "
     "Prima di modificare un file chiama posso_scrivere: se l'esito e' 'blocco' un altro agente "
-    "ci sta lavorando, non scrivere; a fine lavoro chiudi_lavoro."
+    "ci sta lavorando, non scrivere e non liberare il suo lavoro; a fine lavoro chiudi_lavoro."
 )
 
 
@@ -180,16 +235,25 @@ def resolve_target(base: str, progetto: str = "") -> str:
     ws = workspace.find_workspace(base)
     if ws is None or os.path.realpath(base) != str(ws.root):
         return base  # a single project: one graph, `progetto` is ignored
+    # 0.10.5: the agent may work in ANOTHER workspace than the server's (projects moved to
+    # P:\Progetti in October, server bound to Documents): look there too, never fail on it.
+    cwd_ws = workspace.find_workspace(os.getcwd())
+    altro = cwd_ws if cwd_ws is not None and cwd_ws.root != ws.root else None
     key = progetto.strip()
     if key.lower() in ("superiore", "tutto", "workspace", "generale"):
         return str(ws.root)
     if key:
-        p = ws.project_by_id(key)
+        p = ws.project_by_id(key) or (altro.project_by_id(key) if altro is not None else None)
         if p is None:
+            tutti = [*ws.projects, *(altro.projects if altro is not None else [])]
             raise ValueError(f"progetto «{key}» non trovato; disponibili: "
-                             + ", ".join(pr.id for pr in ws.projects))
+                             + ", ".join(pr.id for pr in tutti))
         return str(p.root)
     here = ws.project_of(os.getcwd())
+    if here is None and altro is not None:
+        here = altro.project_of(os.getcwd())
+        if here is None:
+            return str(altro.root)
     return str(here.root) if here is not None else str(ws.root)
 
 
@@ -358,34 +422,37 @@ def build_server(base: str):
         return _warn(project, out)
 
     # --- anti-collisione fra agenti (0.10) -------------------------------------------------
-    from second_brain import lavori
     from second_brain.lock import agent_name
 
     def _file(path: str) -> str:
         return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
 
     @server.tool()
-    def posso_scrivere(file: str) -> dict[str, Any]:
+    def posso_scrivere(file: str, ctx: Context) -> dict[str, Any]:
         """Call BEFORE modifying a file. esito: ok | attenzione (linked to another agent's work,
         or changed on disk since your last write: re-read it) | blocco (another agent is working
         on this file: do NOT write it). On ok/attenzione the file is recorded as yours."""
-        return lavori.posso_scrivere(_file(file), agent_name())
+        return lavori.posso_scrivere(_file(file), agent_name(), **chi_chiama(ctx))
 
     @server.tool()
-    def inizia_lavoro(intento: str, file: list[str] | None = None,
+    def inizia_lavoro(intento: str, ctx: Context, file: list[str] | None = None,
                       progetto: str = "") -> dict[str, Any]:
         """Declare your work on a project (intent + files you plan to change), so other agents
         are stopped before touching them. Returns who else is working there."""
-        return lavori.inizia(_dove(progetto), agent_name(), intento=intento, file=file or [])
+        return lavori.inizia(_dove(progetto), agent_name(), intento=intento, file=file or [],
+                             **chi_chiama(ctx))
 
     @server.tool()
-    def chiudi_lavoro(progetto: str = "") -> dict[str, Any]:
+    def chiudi_lavoro(ctx: Context, progetto: str = "") -> dict[str, Any]:
         """End your work on the project: frees your files for the other agents."""
-        return lavori.chiudi(_dove(progetto), agent_name())
+        chi = chi_chiama(ctx)
+        return lavori.chiudi(_dove(progetto), agent_name(), sessione=chi["sessione"],
+                             pid=chi["pid"])
 
     @server.tool()
     def lavori_in_corso() -> dict[str, Any]:
-        """Every active work in the workspace: project, agent, intent, files, last sign of life."""
+        """Every active work in the workspace: id, project, agent, session, owner process, intent,
+        files, last sign of life."""
         return {"lavori": lavori.in_corso(base)}
 
     return server

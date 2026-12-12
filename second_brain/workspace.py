@@ -14,20 +14,27 @@ The workspace file is plain JSON, every key optional::
 
     {
       "progetti": "auto",                 // or a list: ["web-app", "docs-site", ...]
-      "aggiungi": ["Maestro/tools"],      // extra project roots (also nested ones)
+      "aggiungi": ["Maestro/tools", "corsie-*/*"],   // extra project roots (also nested ones);
+                                          // `*` `?` `[..]` per path segment (0.11)
       "escludi":  ["old-archive", "Pictures"],   // never indexed at all
+      "escludi_ovunque": [".local"],      // folder NAMES never walked, in every graph (0.11)
       "memorie":  ["~/.claude/CLAUDE.md", "~/.claude/projects/*/memory/*.md",
                    "~/.codex/memories/**/*.md", "~/.codex/AGENTS.md"]
     }
+
+``aggiungi`` patterns are re-read when a folder they list changes (a new working copy appears, an
+old one is archived), and so is ``"auto"``: no edit of the workspace file and no server restart.
 
 Everything here is read-only on the user's files; only the store under ``.secondbrain`` is written.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +77,12 @@ class Workspace:
     projects: list[Project] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)    # POSIX rel dirs, never indexed
     memory: list[str] = field(default_factory=list)     # glob patterns (may start with ~)
+    # 0.11: folder names never walked in ANY graph of the workspace (superior and projects), e.g.
+    # ".local" result folders that a project's own nested .gitignore excludes but SB never reads.
+    skip_names: frozenset[str] = frozenset()
+    # 0.11: folders whose LISTING decided the project set ("auto", wildcard `aggiungi`): when one
+    # of them changes, the workspace is read again (see find_workspace).
+    watched: tuple[str, ...] = ()
 
     # --- stores -----------------------------------------------------------------------------
     @property
@@ -163,29 +176,106 @@ def _read_config(root: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+_WILD = re.compile(r"[*?\[]")
+
+
+def _real_dirs(folder: Path) -> list[os.DirEntry[str]]:
+    """Visible sub-folders of ``folder`` (not hidden, not a junction/symlink), sorted by name."""
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
+    except OSError:
+        return []
+    out = []
+    for e in entries:
+        if e.name.startswith(".") or not e.is_dir(follow_symlinks=False):
+            continue
+        try:
+            if e.is_junction() or e.is_symlink():
+                continue
+        except (AttributeError, OSError):
+            pass
+        out.append(e)
+    return out
+
+
+def expand_pattern(root: Path, pattern: str) -> tuple[list[str], list[Path]]:
+    """``aggiungi`` entry -> (matching folders as POSIX rel paths, folders listed to find them).
+
+    Segment by segment: a segment with ``*`` ``?`` ``[..]`` is matched (fnmatchcase, so the same
+    on every platform) against the visible sub-folders, a plain one is just joined. ``**`` is not
+    supported. Hidden folders never match a wildcard. A plain entry is returned as is (it is
+    checked for existence by the caller), with nothing listed.
+    """
+    parts = [s for s in pattern.strip("/").replace("\\", "/").split("/") if s]
+    if not parts or not any(_WILD.search(s) for s in parts):
+        return ["/".join(parts)] if parts else [], []
+    level: list[tuple[Path, str]] = [(root, "")]
+    listed: list[Path] = []
+    for seg in parts:
+        nxt: list[tuple[Path, str]] = []
+        for folder, rel in level:
+            if _WILD.search(seg):
+                listed.append(folder)
+                for e in _real_dirs(folder):
+                    if fnmatch.fnmatchcase(e.name, seg):
+                        nxt.append((Path(e.path), rel + e.name))
+            elif (folder / seg).is_dir():
+                nxt.append((folder / seg, rel + seg))
+        level = [(f, r + "/") for f, r in nxt]
+    return [r.rstrip("/") for _, r in level], listed
+
+
 def load(root: str | os.PathLike[str]) -> Workspace:
     """Read the workspace at ``root`` (the folder holding the workspace file)."""
     root_p = Path(root).resolve()
     cfg = _read_config(root_p)
     exclude = [str(x).strip("/").replace("\\", "/") for x in cfg.get("escludi", [])]
     listed = cfg.get("progetti", "auto")
-    rels = detect_projects(root_p, set(exclude)) if listed == "auto" else [str(x) for x in listed]
-    rels += [str(x) for x in cfg.get("aggiungi", [])]
+    watched: list[Path] = []
+    if listed == "auto":
+        rels = detect_projects(root_p, set(exclude))
+        watched.append(root_p)
+    else:
+        rels = [str(x) for x in listed]
+    for entry in cfg.get("aggiungi", []):
+        found, scanned = expand_pattern(root_p, str(entry))
+        rels += found
+        watched += scanned
+    excluded = {e for e in exclude if e}
     seen: set[str] = set()
     projects: list[Project] = []
     for rel in rels:
         rel = rel.strip("/").replace("\\", "/")
         if not rel or rel in seen or not (root_p / rel).is_dir():
             continue
+        if any(rel == e or rel.startswith(e + "/") for e in excluded):
+            continue  # an excluded folder is never indexed, not even as a project
         seen.add(rel)
         projects.append(Project(id=slug(rel), rel=rel, root=(root_p / rel).resolve()))
     memory = [str(x) for x in cfg.get("memorie", DEFAULT_MEMORY)]
-    return Workspace(root=root_p, projects=projects, exclude=exclude, memory=memory)
+    skip = frozenset(str(x).strip().strip("/\\") for x in cfg.get("escludi_ovunque", [])
+                     if str(x).strip().strip("/\\") and "/" not in str(x).strip().strip("/\\"))
+    return Workspace(root=root_p, projects=projects, exclude=exclude, memory=memory,
+                     skip_names=skip,
+                     watched=tuple(dict.fromkeys(str(w) for w in watched)))
 
 
 # find_workspace is called on every store lookup: cache it, keyed on the workspace file's mtime
 # so an edit to the file (a new project, an exclusion) is picked up without restarting a server.
-_CACHE: dict[str, tuple[int, Workspace | None]] = {}
+# 0.11: also on the mtime of every folder whose listing chose the projects (`watched`): a folder's
+# mtime moves when an entry is created, deleted or renamed in it, so a new working copy becomes a
+# project at the next lookup, at the cost of one stat per watched folder.
+_CACHE: dict[str, tuple[int, tuple[int, ...], Workspace | None]] = {}
+
+
+def _stamp(folders: tuple[str, ...]) -> tuple[int, ...]:
+    out = []
+    for f in folders:
+        try:
+            out.append(os.stat(f).st_mtime_ns)
+        except OSError:
+            out.append(-1)
+    return tuple(out)
 
 
 def find_workspace(path: str | os.PathLike[str]) -> Workspace | None:
@@ -199,10 +289,18 @@ def find_workspace(path: str | os.PathLike[str]) -> Workspace | None:
             continue
         key = str(cand)
         hit = _CACHE.get(key)
-        if hit is not None and hit[0] == mtime:
-            return hit[1]
+        if hit is not None and hit[0] == mtime and (
+                hit[2] is None or _stamp(hit[2].watched) == hit[1]):
+            return hit[2]
+        prima = time.time_ns() - 2_000_000_000  # margin for coarse folder timestamps
         ws = load(cand)
-        _CACHE[key] = (mtime, ws)
+        stamp = _stamp(ws.watched)
+        # A folder changed DURING load() may or may not have been seen by it: its stamp, taken
+        # now, would then hide the change for good. Such a stamp is not kept, so the next lookup
+        # reads the workspace again (one extra read, never a missed project).
+        if any(m < 0 or m >= prima for m in stamp):
+            stamp = (-2,)
+        _CACHE[key] = (mtime, stamp, ws)
         return ws
     return None
 
